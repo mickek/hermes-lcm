@@ -963,6 +963,25 @@ class LCMEngine(ContextEngine):
             else count_messages_tokens(messages)
         )
 
+        # Hermes stamps the dispatch reason on the engine while holding the compression
+        # lease. A replay cleanup requests this same entry point even when the host is
+        # well below budget. Do not spend a leaf summary simply to apply the safe view.
+        # Missing reason (older hosts), manual compaction and real budget pressure keep
+        # their previous behavior. Never return the unsanitized original here.
+        dispatch = getattr(self, "_compression_telemetry_seed", None)
+        if (isinstance(dispatch, dict) and dispatch.get("trigger_source") == "engine_preflight"
+                and not force_overflow and not deferred_maintenance_active
+                and 0 < estimated_active_tokens < self.threshold_tokens
+                and count_messages_tokens(messages) < self.threshold_tokens):
+            sanitized = self._sanitize_active_context_messages(
+                working_messages, insert_missing_tool_stubs=False,
+            )
+            self._ingest_cursor = len(sanitized)
+            self._last_compression_status = "sanitized" if sanitized != messages else "noop"
+            self._last_compression_noop_reason = "" if sanitized != messages else "no replay changes"
+            logger.info("LCM preflight: replay cleanup below threshold; no summary requested")
+            return sanitized
+
         # Auto-derive focus topic from recent user turns when not explicitly
         # provided.  Uses already-redacted ``working_messages`` so that the
         # same configured redaction path covers derived focus text — preventing

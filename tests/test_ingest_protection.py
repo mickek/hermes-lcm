@@ -2103,6 +2103,52 @@ def test_quarantined_assistant_output_does_not_enter_summaries_or_active_context
     assert all(BROKEN_ASSISTANT_MARKER not in node.summary for node in nodes)
 
 
+def test_replay_only_preflight_preserves_history_without_spending_a_summary(tmp_path, monkeypatch):
+    config = LCMConfig(database_path=str(tmp_path / "lcm.db"), fresh_tail_count=1,
+                       leaf_chunk_tokens=100, context_threshold=0.85,
+                       large_output_externalization_path=str(tmp_path / "externalized"))
+    engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
+    engine.on_session_start("replay-only", conversation_id="replay-only", context_length=1_000_000)
+    messages = [{"role": "user", "content": "ordinary historical detail " * 200},
+                {"role": "assistant", "content": _broken_assistant_output()},
+                {"role": "user", "content": "fresh tail"}]
+    assert engine.should_compress_preflight(messages)
+    def unexpected_summary(*args, **kwargs):
+        raise AssertionError("replay-only preflight submitted a summary")
+
+    engine._compression_telemetry_seed = {"trigger_source": "engine_preflight"}
+    monkeypatch.setattr(engine, "_summarize_leaf_chunk_with_rescue", unexpected_summary)
+    active = engine.compress(messages, current_tokens=15_000)
+    assert active[0] == messages[0] and active[-1] == messages[-1]
+    assert "assistant output quarantined" in str(active[1]["content"])
+    assert not engine._dag.get_session_nodes(engine.current_session_id)
+
+
+def test_preflight_replay_guard_preserves_explicit_and_pressure_driven_compaction(tmp_path, monkeypatch):
+    messages = [{"role": "user", "content": "ordinary historical detail " * 200},
+                {"role": "assistant", "content": _broken_assistant_output()},
+                {"role": "user", "content": "fresh tail"}]
+    for case, trigger, budget, cap, deferred in (
+        ("manual", "manual", 15_000, 0, False),
+        ("threshold", "engine_preflight", 900_000, 0, False),
+        ("overflow", "engine_preflight", 15_000, 12_000, False),
+        ("deferred", "engine_preflight", 15_000, 0, True),
+    ):
+        config = LCMConfig(database_path=str(tmp_path / f"{case}.db"), fresh_tail_count=1,
+                           leaf_chunk_tokens=100, context_threshold=0.85, max_assembly_tokens=cap,
+                           deferred_maintenance_enabled=deferred,
+                           large_output_externalization_path=str(tmp_path / case))
+        engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
+        engine.on_session_start(case, conversation_id=case, context_length=1_000_000)
+        if deferred:
+            engine._lifecycle.record_debt(case, kind="raw_backlog", size_estimate=500)
+        engine._compression_telemetry_seed = {"trigger_source": trigger}
+        monkeypatch.setattr(lcm_engine_module, "summarize_with_escalation", lambda **kw: ("ordinary detail", 1))
+        engine.compress(messages, current_tokens=budget)
+        assert engine._dag.get_session_nodes(case), case
+        engine.shutdown()
+
+
 def test_preflight_quarantined_assistant_rebind_keeps_durable_placeholder(tmp_path):
     config = LCMConfig(
         database_path=str(tmp_path / "lcm.db"),
